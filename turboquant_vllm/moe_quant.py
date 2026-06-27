@@ -10,6 +10,7 @@ Installed by ``weight_quant._replace_linear_layers`` Phase 2A.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import torch
 
@@ -194,6 +195,12 @@ class TurboQuantFusedMoEMethod(FusedMoEMethodBase, CustomOp):
         self._w2 = w2_compressed
         self._pool = scratch_pool
         self._base_method = base_method
+        self._delegate_apply_signature = (
+            self._method_signature(base_method, "apply") if base_method is not None else None
+        )
+        self._delegate_apply_monolithic_signature = (
+            self._method_signature(base_method, "apply_monolithic") if base_method is not None else None
+        )
         if base_method is not None:
             self.moe_kernel = getattr(base_method, "moe_kernel", None)
             self.moe_quant_config = getattr(base_method, "moe_quant_config", None)
@@ -235,14 +242,49 @@ class TurboQuantFusedMoEMethod(FusedMoEMethodBase, CustomOp):
     def _delegate_method(self, layer: torch.nn.Module):
         return self._base_method or layer.base_quant_method
 
+    @staticmethod
+    def _method_signature(delegate, method_name: str) -> tuple[frozenset[str], bool]:
+        method = getattr(delegate, method_name)
+        try:
+            params = inspect.signature(method).parameters
+        except (TypeError, ValueError):
+            return frozenset(), False
+        accepts_var_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        accepted = frozenset(
+            name
+            for name, param in params.items()
+            if param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        return accepted, accepts_var_kwargs
+
+    @staticmethod
+    def _filter_kwargs(
+        kwargs: dict[str, object],
+        signature_info: tuple[frozenset[str], bool],
+    ) -> dict[str, object]:
+        accepted, accepts_var_kwargs = signature_info
+        if accepts_var_kwargs:
+            return kwargs
+        return {name: value for name, value in kwargs.items() if name in accepted}
+
     def apply(
         self,
         layer: torch.nn.Module,
         x: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
+        shared_experts=None,
         shared_experts_input: torch.Tensor | None = None,
+        **extra_kwargs,
     ):
+        # vLLM 0.22 (vllm-project/vllm#40735) added ``shared_experts``
+        # before ``shared_experts_input``. If an older positional caller
+        # passes the input tensor in the fifth slot, preserve the pre-0.22
+        # meaning.
+        if shared_experts_input is None and isinstance(shared_experts, torch.Tensor):
+            shared_experts_input = shared_experts
+            shared_experts = None
+
         # ``layer.w13_weight.data`` / ``layer.w2_weight.data`` were
         # re-pointed at ``pool.w13`` / ``pool.w2`` at install time, so
         # writing into the pool buffers here makes the freshly
@@ -260,25 +302,43 @@ class TurboQuantFusedMoEMethod(FusedMoEMethodBase, CustomOp):
         self._w13.decompress_experts_into(pool.w13, active_experts, fp32_scratch=pool.w13_fp32)
         self._w2.decompress_experts_into(pool.w2, active_experts, fp32_scratch=pool.w2_fp32)
 
-        return self._delegate_method(layer).apply(
-            layer=layer,
-            x=x,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            shared_experts_input=shared_experts_input,
-        )
+        delegate = self._delegate_method(layer)
+        signature_info = self._delegate_apply_signature
+        if signature_info is None:
+            signature_info = self._method_signature(delegate, "apply")
+            self._delegate_apply_signature = signature_info
+        kwargs = {
+            "layer": layer,
+            "x": x,
+            "topk_weights": topk_weights,
+            "topk_ids": topk_ids,
+            "shared_experts": shared_experts,
+            "shared_experts_input": shared_experts_input,
+            **extra_kwargs,
+        }
+        return delegate.apply(**self._filter_kwargs(kwargs, signature_info))
 
     def apply_monolithic(
         self,
         layer: torch.nn.Module,
         x: torch.Tensor,
         router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+        **extra_kwargs,
     ):
         pool = self._pool
         self._w13.decompress_into(pool.w13, fp32_scratch=pool.w13_fp32)
         self._w2.decompress_into(pool.w2, fp32_scratch=pool.w2_fp32)
-        return self._delegate_method(layer).apply_monolithic(
-            layer=layer,
-            x=x,
-            router_logits=router_logits,
-        )
+        delegate = self._delegate_method(layer)
+        signature_info = self._delegate_apply_monolithic_signature
+        if signature_info is None:
+            signature_info = self._method_signature(delegate, "apply_monolithic")
+            self._delegate_apply_monolithic_signature = signature_info
+        kwargs = {
+            "layer": layer,
+            "x": x,
+            "router_logits": router_logits,
+            "input_ids": input_ids,
+            **extra_kwargs,
+        }
+        return delegate.apply_monolithic(**self._filter_kwargs(kwargs, signature_info))

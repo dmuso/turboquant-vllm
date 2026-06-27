@@ -32,7 +32,7 @@ from turboquant_vllm.weight_quant import (
     TurboQuantWrapper,
     _replace_linear_layers,
 )
-from turboquant_vllm.moe_quant import _active_local_experts
+from turboquant_vllm.moe_quant import TurboQuantFusedMoEMethod, _active_local_experts
 
 
 class _FakeMoeConfig:
@@ -286,6 +286,186 @@ class TestActiveLocalExperts(unittest.TestCase):
                 torch.tensor([1, -1, 2, -1, -1, -1], dtype=torch.int32),
             )
         )
+
+
+class _FakeCompressedForApply:
+    def __init__(self):
+        self.calls = []
+
+    def decompress_experts_into(self, output, active_experts, fp32_scratch=None):
+        self.calls.append((output, active_experts.clone(), fp32_scratch))
+
+
+class _DelegateWithSharedExperts:
+    def __init__(self):
+        self.kwargs = None
+
+    def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input, future_flag=None):
+        self.kwargs = {
+            "layer": layer,
+            "x": x,
+            "topk_weights": topk_weights,
+            "topk_ids": topk_ids,
+            "shared_experts": shared_experts,
+            "shared_experts_input": shared_experts_input,
+            "future_flag": future_flag,
+        }
+        return "new-vllm"
+
+
+class _DelegateWithoutSharedExperts:
+    def __init__(self):
+        self.kwargs = None
+
+    def apply(self, layer, x, topk_weights, topk_ids, shared_experts_input):
+        self.kwargs = {
+            "layer": layer,
+            "x": x,
+            "topk_weights": topk_weights,
+            "topk_ids": topk_ids,
+            "shared_experts_input": shared_experts_input,
+        }
+        return "old-vllm"
+
+
+class _MonolithicDelegateWithInputIds:
+    def __init__(self):
+        self.kwargs = None
+
+    def apply_monolithic(self, layer, x, router_logits, input_ids=None):
+        self.kwargs = {
+            "layer": layer,
+            "x": x,
+            "router_logits": router_logits,
+            "input_ids": input_ids,
+        }
+        return "monolithic-new"
+
+
+class _MonolithicDelegateWithoutInputIds:
+    def __init__(self):
+        self.kwargs = None
+
+    def apply_monolithic(self, layer, x, router_logits):
+        self.kwargs = {
+            "layer": layer,
+            "x": x,
+            "router_logits": router_logits,
+        }
+        return "monolithic-old"
+
+
+class TestTurboQuantFusedMoEApplySignature(unittest.TestCase):
+    def _build_method(self, delegate):
+        method = object.__new__(TurboQuantFusedMoEMethod)
+        method._w13 = _FakeCompressedForApply()
+        method._w2 = _FakeCompressedForApply()
+        method._pool = types.SimpleNamespace(
+            w13=torch.empty(4, 8, 8),
+            w2=torch.empty(4, 8, 8),
+            w13_fp32=None,
+            w2_fp32=None,
+        )
+        method._base_method = delegate
+        method._delegate_apply_signature = (
+            TurboQuantFusedMoEMethod._method_signature(delegate, "apply") if hasattr(delegate, "apply") else None
+        )
+        method._delegate_apply_monolithic_signature = (
+            TurboQuantFusedMoEMethod._method_signature(delegate, "apply_monolithic")
+            if hasattr(delegate, "apply_monolithic")
+            else None
+        )
+        return method
+
+    def test_apply_forwards_shared_experts_for_vllm_022_delegate(self):
+        delegate = _DelegateWithSharedExperts()
+        method = self._build_method(delegate)
+        layer = nn.Module()
+        x = torch.randn(2, 8)
+        topk_weights = torch.randn(2, 2)
+        topk_ids = torch.tensor([[0, 2], [1, 2]], dtype=torch.int64)
+        shared_experts = object()
+        shared_experts_input = torch.randn(2, 8)
+
+        result = method.apply(
+            layer=layer,
+            x=x,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            shared_experts=shared_experts,
+            shared_experts_input=shared_experts_input,
+            future_flag=True,
+            ignored_flag=True,
+        )
+
+        self.assertEqual(result, "new-vllm")
+        self.assertIs(delegate.kwargs["shared_experts"], shared_experts)
+        self.assertIs(delegate.kwargs["shared_experts_input"], shared_experts_input)
+        self.assertTrue(delegate.kwargs["future_flag"])
+        self.assertTrue(torch.equal(method._w13.calls[0][1], topk_ids.flatten().to(torch.int32)))
+
+    def test_apply_omits_shared_experts_for_old_delegate(self):
+        delegate = _DelegateWithoutSharedExperts()
+        method = self._build_method(delegate)
+        shared_experts_input = torch.randn(2, 8)
+
+        result = method.apply(
+            nn.Module(),
+            torch.randn(2, 8),
+            torch.randn(2, 2),
+            torch.tensor([[0, 1], [2, 3]], dtype=torch.int64),
+            shared_experts_input=shared_experts_input,
+        )
+
+        self.assertEqual(result, "old-vllm")
+        self.assertIs(delegate.kwargs["shared_experts_input"], shared_experts_input)
+        self.assertNotIn("shared_experts", delegate.kwargs)
+
+    def test_apply_preserves_old_fifth_positional_shared_experts_input(self):
+        delegate = _DelegateWithoutSharedExperts()
+        method = self._build_method(delegate)
+        shared_experts_input = torch.randn(2, 8)
+
+        result = method.apply(
+            nn.Module(),
+            torch.randn(2, 8),
+            torch.randn(2, 2),
+            torch.tensor([[0, 1]], dtype=torch.int64),
+            shared_experts_input,
+        )
+
+        self.assertEqual(result, "old-vllm")
+        self.assertIs(delegate.kwargs["shared_experts_input"], shared_experts_input)
+
+    def test_apply_monolithic_forwards_input_ids_when_supported(self):
+        delegate = _MonolithicDelegateWithInputIds()
+        method = self._build_method(delegate)
+        input_ids = torch.tensor([1, 2])
+
+        result = method.apply_monolithic(
+            layer=nn.Module(),
+            x=torch.randn(2, 8),
+            router_logits=torch.randn(2, 4),
+            input_ids=input_ids,
+            ignored_flag=True,
+        )
+
+        self.assertEqual(result, "monolithic-new")
+        self.assertIs(delegate.kwargs["input_ids"], input_ids)
+
+    def test_apply_monolithic_omits_input_ids_for_older_delegate(self):
+        delegate = _MonolithicDelegateWithoutInputIds()
+        method = self._build_method(delegate)
+
+        result = method.apply_monolithic(
+            layer=nn.Module(),
+            x=torch.randn(2, 8),
+            router_logits=torch.randn(2, 4),
+            input_ids=torch.tensor([1, 2]),
+        )
+
+        self.assertEqual(result, "monolithic-old")
+        self.assertNotIn("input_ids", delegate.kwargs)
 
 
 # ---------------------------------------------------------------------------
